@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AR Body Movement Game</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- MediaPipe Pose -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+</head>
+<body class="bg-slate-900 text-white font-sans min-h-screen flex items-center justify-center overflow-hidden relative">
+
+    <!-- 1. หน้าจอเริ่มเกม (Start Screen) -->
+    <div id="startScreen" class="bg-slate-800 p-8 rounded-xl shadow-2xl text-center w-full max-w-md z-20 absolute">
+        <h1 class="text-3xl font-bold mb-2 text-indigo-400">AR Catch Game</h1>
+        <p class="text-gray-400 mb-6">ใช้มือของคุณแตะเป้าหมายบนหน้าจอให้ได้มากที่สุด</p>
+        <input type="text" id="playerName" placeholder="กรอกชื่อของคุณ" 
+            class="w-full p-3 rounded bg-slate-700 border border-slate-600 focus:border-indigo-500 focus:outline-none mb-4 text-center text-lg">
+        <button id="startBtn" onclick="startGame()" 
+            class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-3 px-4 rounded transition duration-200">
+            เริ่มเกม
+        </button>
+        <p id="startError" class="text-red-400 mt-2 hidden text-sm">กรุณากรอกชื่อก่อนเริ่มเกม</p>
+    </div>
+
+    <!-- 1.5 หน้าจอโหลด (Loading Screen) -->
+    <div id="loadingScreen" class="hidden bg-slate-900 absolute inset-0 z-30 flex flex-col items-center justify-center">
+        <div class="animate-spin rounded-full h-16 w-16 border-t-4 border-indigo-500 mb-4"></div>
+        <h2 class="text-2xl font-bold text-indigo-400">กำลังเปิดกล้องและโหลดโมเดล AI...</h2>
+        <p class="text-gray-400 mt-2">อาจใช้เวลา 5-15 วินาทีในครั้งแรก (โปรดอนุญาตให้ใช้งานกล้อง)</p>
+    </div>
+
+    <!-- 2. หน้าจอเล่นเกม (Game Screen) -->
+    <div id="gameScreen" class="hidden w-full h-screen relative z-10">
+        <!-- UI ข้อมูลเกม -->
+        <div class="absolute top-4 left-4 z-20 bg-slate-800/80 p-4 rounded-lg backdrop-blur-sm border border-slate-700 shadow-lg">
+            <p class="text-lg">ผู้เล่น: <span id="displayPlayerName" class="font-bold text-indigo-400"></span></p>
+            <p class="text-xl">คะแนน: <span id="scoreDisplay" class="font-bold text-green-400 text-2xl">0</span></p>
+            <p class="text-xl">เวลา: <span id="timeDisplay" class="font-bold text-red-400 text-2xl">30</span> วินาที</p>
+        </div>
+        
+        <!-- ซ่อน Video แบบคงโครงสร้างไว้ (ห้ามใช้ display: none) เพื่อให้สตรีมกล้องไม่ถูกเบราว์เซอร์ตัด -->
+        <video id="videoElement" class="absolute w-0 h-0 opacity-0 pointer-events-none" autoplay playsinline></video>
+        <!-- Canvas แสดงผล -->
+        <canvas id="gameCanvas" class="w-full h-full object-cover transform scale-x-[-1]"></canvas>
+    </div>
+
+    <!-- 3. หน้าจอจบเกม (End Screen) -->
+    <div id="endScreen" class="hidden bg-slate-800 p-8 rounded-xl shadow-2xl text-center w-full max-w-md z-40 absolute">
+        <h2 class="text-4xl font-bold mb-4 text-green-400">หมดเวลา!</h2>
+        <p class="text-xl mb-2">ทำได้: <span id="finalScore" class="font-bold text-3xl">0</span> คะแนน</p>
+        <p id="uploadStatus" class="text-yellow-400 mt-4 animate-pulse">กำลังส่งข้อมูลคะแนน...</p>
+        <button onclick="location.reload()" 
+            class="mt-6 w-full bg-slate-600 hover:bg-slate-500 text-white font-bold py-3 px-4 rounded transition duration-200">
+            เล่นอีกครั้ง
+        </button>
+    </div>
+
+    <script>
+        // === การตั้งค่าระบบ (Configuration) ===
+        const GOOGLE_APP_SCRIPT_URL = 'YOUR_GOOGLE_APPS_SCRIPT_WEB_APP_URL'; // ** ใส่ URL ของ GAS ที่นี่ **
+        const GAME_DURATION = 30; // วินาที
+        
+        let playerName = "";
+        let score = 0;
+        let timeLeft = GAME_DURATION;
+        let gameInterval;
+        let camera;
+        let target = { x: 0.5, y: 0.5, radius: 0.06 }; 
+        let isGameRunning = false;
+        let isModelLoaded = false;
+
+        const canvasElement = document.getElementById('gameCanvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const videoElement = document.getElementById('videoElement');
+        const scoreDisplay = document.getElementById('scoreDisplay');
+        const timeDisplay = document.getElementById('timeDisplay');
+
+        function resizeCanvas() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        function spawnTarget() {
+            target.x = 0.2 + (Math.random() * 0.6); 
+            target.y = 0.2 + (Math.random() * 0.6);
+        }
+
+        async function startGame() {
+            const nameInput = document.getElementById('playerName').value.trim();
+            if (!nameInput) {
+                document.getElementById('startError').classList.remove('hidden');
+                return;
+            }
+            
+            playerName = nameInput;
+            document.getElementById('startScreen').classList.add('hidden');
+            document.getElementById('loadingScreen').classList.remove('hidden'); // แสดงหน้า Loading
+            document.getElementById('displayPlayerName').textContent = playerName;
+
+            // ตรวจสอบสิทธิ์กล้องเบื้องต้น
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                videoElement.srcObject = stream; // จองสตรีมไว้ก่อน
+                initMediaPipe();
+            } catch (err) {
+                alert("ไม่สามารถเข้าถึงกล้องได้ กรุณาอนุญาตให้เว็บไซต์ใช้งานกล้อง (Camera Permission)");
+                location.reload();
+            }
+        }
+
+        async function initMediaPipe() {
+            const pose = new Pose({locateFile: (file) => {
+                return `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`;
+            }});
+            
+            pose.setOptions({
+                modelComplexity: 1,
+                smoothLandmarks: true,
+                minDetectionConfidence: 0.5,
+                minTrackingConfidence: 0.5
+            });
+            
+            pose.onResults(onResults);
+
+            camera = new Camera(videoElement, {
+                onFrame: async () => {
+                    await pose.send({image: videoElement});
+                },
+                width: 1280,
+                height: 720
+            });
+            
+            camera.start();
+        }
+
+        function onResults(results) {
+            // ปิดหน้าจอ Loading ทันทีที่ AI เริ่มตรวจจับเฟรมแรกได้สำเร็จ
+            if (!isModelLoaded) {
+                isModelLoaded = true;
+                document.getElementById('loadingScreen').classList.add('hidden');
+                document.getElementById('gameScreen').classList.remove('hidden');
+                isGameRunning = true;
+                spawnTarget();
+                startTimer();
+            }
+
+            if (!isGameRunning) return;
+
+            // วาดภาพวิดีโอลง Canvas
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+
+            // วาด Skeleton 
+            if (results.poseLandmarks) {
+                drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS, {color: '#00FF00', lineWidth: 3});
+                drawLandmarks(canvasCtx, results.poseLandmarks, {color: '#FF0000', lineWidth: 1, radius: 2});
+                checkCollision(results.poseLandmarks);
+            }
+
+            drawTarget();
+            canvasCtx.restore();
+        }
+
+        function drawTarget() {
+            const x = target.x * canvasElement.width;
+            const y = target.y * canvasElement.height;
+            const radius = target.radius * Math.min(canvasElement.width, canvasElement.height);
+
+            canvasCtx.beginPath();
+            canvasCtx.arc(x, y, radius, 0, 2 * Math.PI);
+            canvasCtx.fillStyle = '#FBBF24'; // สีเหลืองทอง
+            canvasCtx.fill();
+            canvasCtx.lineWidth = 4;
+            canvasCtx.strokeStyle = '#FFFFFF';
+            canvasCtx.stroke();
+            canvasCtx.closePath();
+        }
+
+        function checkCollision(landmarks) {
+            const leftWrist = landmarks[15];
+            const rightWrist = landmarks[16];
+            const checkPoints = [leftWrist, rightWrist];
+
+            const targetX = target.x;
+            const targetY = target.y;
+            const relativeRadius = target.radius; 
+
+            for (let pt of checkPoints) {
+                if (pt && pt.visibility > 0.5) { 
+                    const dx = pt.x - targetX;
+                    const dy = pt.y - targetY;
+                    const distance = Math.sqrt(dx * dx + dy * dy);
+
+                    // เพิ่ม Threshold การชนเล็กน้อยให้เล่นง่ายขึ้น
+                    if (distance < (relativeRadius + 0.02)) {
+                        score += 10;
+                        scoreDisplay.textContent = score;
+                        spawnTarget(); 
+                        break;
+                    }
+                }
+            }
+        }
+
+        function startTimer() {
+            gameInterval = setInterval(() => {
+                timeLeft--;
+                timeDisplay.textContent = timeLeft;
+                
+                if (timeLeft <= 0) {
+                    endGame();
+                }
+            }, 1000);
+        }
+
+        function endGame() {
+            isGameRunning = false;
+            clearInterval(gameInterval);
+            
+            // ปิดกล้องเพื่อคืนทรัพยากร
+            if(camera) camera.stop();
+            const stream = videoElement.srcObject;
+            if(stream) {
+                const tracks = stream.getTracks();
+                tracks.forEach(track => track.stop());
+            }
+
+            document.getElementById('gameScreen').classList.add('hidden');
+            document.getElementById('endScreen').classList.remove('hidden');
+            document.getElementById('finalScore').textContent = score;
+
+            sendDataToGAS();
+        }
+
+        function sendDataToGAS() {
+            const uploadStatus = document.getElementById('uploadStatus');
+            
+            const payload = {
+                name: playerName,
+                score: score,
+                timestamp: new Date().toISOString()
+            };
+
+            fetch(GOOGLE_APP_SCRIPT_URL, {
+                method: 'POST',
+                body: JSON.stringify(payload),
+                headers: {
+                    'Content-Type': 'text/plain;charset=utf-8'
+                }
+            })
+            .then(response => response.text())
+            .then(result => {
+                uploadStatus.textContent = "บันทึกคะแนนสำเร็จ!";
+                uploadStatus.classList.replace('text-yellow-400', 'text-green-400');
+                uploadStatus.classList.remove('animate-pulse');
+            })
+            .catch(error => {
+                console.error("Error:", error);
+                uploadStatus.textContent = "เกิดข้อผิดพลาดในการบันทึกคะแนน";
+                uploadStatus.classList.replace('text-yellow-400', 'text-red-400');
+                uploadStatus.classList.remove('animate-pulse');
+            });
+        }
+    </script>
+</body>
+</html>
